@@ -122,6 +122,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // Warm Markdown render cache for recent conversations on a background utility thread
         MarkdownMessageView.prewarm(sessions: ConversationStore.shared.sessions)
 
+        // Keep AGY warm and ready in the background when enabled (default ON)
+        SettingsStore.shared.syncAGYWarmWorker(conversationId: nil)
+
         // If launched automatically at login/restart, stay silent in the background until ⌥Space is pressed.
         // If launched manually by the user (e.g. from /Applications), open and focus the main full-size window.
         if !wasLaunchedAtStartup(notification) {
@@ -148,6 +151,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        AGYCLIRunner.shared.shutdownWarmWorkers()
         LocalAPIServer.shared.stop()
         ChatViewModel.shared.persistCurrentSession()
     }

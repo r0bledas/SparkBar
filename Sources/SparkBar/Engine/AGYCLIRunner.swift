@@ -17,14 +17,283 @@ private final class AGYProcessBox: @unchecked Sendable {
     func get() -> Process? { lock.lock(); defer { lock.unlock() }; return proc }
 }
 
-/// On-demand, zero-idle-RAM runner for the Google Antigravity (`agy`) CLI.
-/// Spawns `agy -p ... --output-format stream-json` per turn, streams NDJSON events live,
-/// and exits cleanly when the turn finishes so idle RAM remains 0 MB.
+private enum AGYWarmLine {
+    case stdout(String)
+    case stderr(String)
+    case eof
+}
+
+/// Persistent bidirectional `agy --input-format stream-json --output-format stream-json` process.
+/// Eliminates the ~2-3.5s cold startup delay on every turn when "Keep AGY Always Warm" is enabled.
+private final class AGYWarmWorker: @unchecked Sendable {
+    let binaryPath: String
+    let portableRoot: String
+    let model: String
+    let allowTools: Bool
+    let workingDirectory: String
+
+    let process: Process
+    let stdinPipe: Pipe
+    let stdoutPipe: Pipe
+    let stderrPipe: Pipe
+
+    private let stateLock = NSLock()
+    private var _conversationId: String?
+    private var _hasServedTurn: Bool = false
+    private var _isBusy: Bool = false
+    private var _isClosed: Bool = false
+    private var _stderrTail: [String] = []
+
+    private let lineCondition = NSCondition()
+    private var lineQueue: [AGYWarmLine] = []
+    private var stdoutBuffer = Data()
+    private var stderrBuffer = Data()
+
+    var conversationId: String? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _conversationId }
+        set { stateLock.lock(); _conversationId = newValue; stateLock.unlock() }
+    }
+
+    var hasServedTurn: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _hasServedTurn }
+        set { stateLock.lock(); _hasServedTurn = newValue; stateLock.unlock() }
+    }
+
+    var isBusy: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _isBusy }
+        set { stateLock.lock(); _isBusy = newValue; stateLock.unlock() }
+    }
+
+    var isClosed: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }; return _isClosed
+    }
+
+    var isAlive: Bool {
+        !isClosed && process.isRunning
+    }
+
+    var stderrTail: [String] {
+        stateLock.lock(); defer { stateLock.unlock() }; return _stderrTail
+    }
+
+    init(
+        binaryPath: String,
+        portableRoot: String,
+        model: String,
+        allowTools: Bool,
+        workingDirectory: String,
+        conversationId: String?,
+        process: Process,
+        stdinPipe: Pipe,
+        stdoutPipe: Pipe,
+        stderrPipe: Pipe
+    ) {
+        self.binaryPath = binaryPath
+        self.portableRoot = portableRoot
+        self.model = model
+        self.allowTools = allowTools
+        self.workingDirectory = workingDirectory
+        self._conversationId = conversationId
+        self.process = process
+        self.stdinPipe = stdinPipe
+        self.stdoutPipe = stdoutPipe
+        self.stderrPipe = stderrPipe
+
+        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            guard let self = self else { return }
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                self.pushEOF()
+                return
+            }
+            self.appendStdout(chunk)
+        }
+
+        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            guard let self = self else { return }
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            self.appendStderr(chunk)
+        }
+    }
+
+    private func appendStdout(_ chunk: Data) {
+        var completeLines: [String] = []
+        stateLock.lock()
+        stdoutBuffer.append(chunk)
+        while let nlRange = stdoutBuffer.firstRange(of: Data([0x0A])) {
+            let lineData = stdoutBuffer.subdata(in: stdoutBuffer.startIndex..<nlRange.lowerBound)
+            stdoutBuffer.removeSubrange(stdoutBuffer.startIndex...nlRange.lowerBound)
+            if let line = String(data: lineData, encoding: .utf8) {
+                completeLines.append(line)
+            }
+        }
+        stateLock.unlock()
+
+        if !completeLines.isEmpty {
+            lineCondition.lock()
+            for line in completeLines {
+                lineQueue.append(.stdout(line))
+            }
+            lineCondition.signal()
+            lineCondition.unlock()
+        }
+    }
+
+    private func appendStderr(_ chunk: Data) {
+        var completeLines: [String] = []
+        stateLock.lock()
+        stderrBuffer.append(chunk)
+        while let nlRange = stderrBuffer.firstRange(of: Data([0x0A])) {
+            let lineData = stderrBuffer.subdata(in: stderrBuffer.startIndex..<nlRange.lowerBound)
+            stderrBuffer.removeSubrange(stderrBuffer.startIndex...nlRange.lowerBound)
+            if let line = String(data: lineData, encoding: .utf8) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    completeLines.append(trimmed)
+                    _stderrTail.append(trimmed)
+                    if _stderrTail.count > 40 {
+                        _stderrTail.removeFirst(_stderrTail.count - 40)
+                    }
+                }
+            }
+        }
+        stateLock.unlock()
+
+        if !completeLines.isEmpty {
+            lineCondition.lock()
+            for line in completeLines {
+                lineQueue.append(.stderr(line))
+            }
+            lineCondition.signal()
+            lineCondition.unlock()
+        }
+    }
+
+    private func pushEOF() {
+        var leftoverLine: String?
+        stateLock.lock()
+        if !stdoutBuffer.isEmpty {
+            leftoverLine = String(data: stdoutBuffer, encoding: .utf8)
+            stdoutBuffer.removeAll()
+        }
+        stateLock.unlock()
+
+        lineCondition.lock()
+        if let leftover = leftoverLine, !leftover.isEmpty {
+            lineQueue.append(.stdout(leftover))
+        }
+        lineQueue.append(.eof)
+        lineCondition.broadcast()
+        lineCondition.unlock()
+    }
+
+    func popLine(timeout: TimeInterval) -> AGYWarmLine? {
+        lineCondition.lock()
+        defer { lineCondition.unlock() }
+        if !lineQueue.isEmpty {
+            return lineQueue.removeFirst()
+        }
+        if isClosed {
+            return .eof
+        }
+        _ = lineCondition.wait(until: Date(timeIntervalSinceNow: timeout))
+        if !lineQueue.isEmpty {
+            return lineQueue.removeFirst()
+        }
+        return nil
+    }
+
+    func drainStaleLines() {
+        lineCondition.lock()
+        let sawEOF = lineQueue.contains {
+            if case .eof = $0 { return true }
+            return false
+        }
+        lineQueue.removeAll()
+        lineCondition.unlock()
+        if sawEOF {
+            close()
+        }
+    }
+
+    func writeLine(_ data: Data) throws {
+        var payload = data
+        if payload.last != 0x0A {
+            payload.append(0x0A)
+        }
+        try stdinPipe.fileHandleForWriting.write(contentsOf: payload)
+    }
+
+    func matches(
+        binaryPath: String,
+        portableRoot: String,
+        model: String,
+        allowTools: Bool,
+        workingDirectory: String,
+        conversationId: String?
+    ) -> Bool {
+        guard isAlive else { return false }
+        guard self.binaryPath == binaryPath,
+              self.portableRoot == portableRoot,
+              self.model == model,
+              self.allowTools == allowTools,
+              self.workingDirectory == workingDirectory else {
+            return false
+        }
+        if let requestedConv = conversationId, !requestedConv.isEmpty {
+            return self.conversationId == requestedConv
+        }
+        return !hasServedTurn
+    }
+
+    func close() {
+        stateLock.lock()
+        if _isClosed {
+            stateLock.unlock()
+            return
+        }
+        _isClosed = true
+        _isBusy = false
+        stateLock.unlock()
+
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+        try? stdinPipe.fileHandleForWriting.close()
+
+        lineCondition.lock()
+        lineQueue.append(.eof)
+        lineCondition.broadcast()
+        lineCondition.unlock()
+
+        let proc = process
+        if proc.isRunning {
+            proc.terminate()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) {
+                if proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                }
+            }
+        }
+    }
+}
+
+/// Runner for the Google Antigravity (`agy`) CLI.
+/// Supports both a persistent warm `stream-json` worker (default ON for instant replies)
+/// and a zero-idle-RAM one-shot `agy -p` fallback.
 public final class AGYCLIRunner: @unchecked Sendable {
     public static let shared = AGYCLIRunner()
 
     private let processLock = NSLock()
     private var interactiveProcesses: [UUID: Process] = [:]
+    private let warmLock = NSLock()
+    private var warmWorker: AGYWarmWorker?
+    private var isPrewarming: Bool = false
+    private var isShuttingDown: Bool = false
 
     private init() {}
 
@@ -347,6 +616,23 @@ public final class AGYCLIRunner: @unchecked Sendable {
         }
     }
 
+    /// Encodes a single user turn for `agy --input-format stream-json`.
+    public static func encodeUserMessageJSON(_ prompt: String) -> Data? {
+        let payload: [String: Any] = [
+            "event": "user",
+            "message": [
+                "role": "user",
+                "content": prompt
+            ]
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return nil
+        }
+        var line = data
+        line.append(0x0A)
+        return line
+    }
+
     /// Terminates any currently running interactive `agy` UI subprocesses immediately (without killing concurrent LocalAPIServer requests).
     public func cancelCurrentProcess() {
         processLock.lock()
@@ -362,6 +648,390 @@ public final class AGYCLIRunner: @unchecked Sendable {
                 }
             }
         }
+
+        warmLock.lock()
+        let busyWorker = (warmWorker?.isBusy == true) ? warmWorker : nil
+        if busyWorker != nil {
+            warmWorker = nil
+        }
+        warmLock.unlock()
+        busyWorker?.close()
+    }
+
+    /// Evicts and terminates the persistent warm `agy` worker immediately.
+    public func shutdownWarmWorkers() {
+        warmLock.lock()
+        isShuttingDown = true
+        let worker = warmWorker
+        warmWorker = nil
+        warmLock.unlock()
+        worker?.close()
+    }
+
+    /// Proactively spawns & keeps a warm `agy` worker ready in the background for the current config.
+    public func prewarmInteractive(
+        model: String,
+        conversationId: String?,
+        allowTools: Bool,
+        customBinaryPath: String = "",
+        portableRoot: String = "",
+        workingDirectory: String? = nil
+    ) {
+        guard let binaryPath = Self.resolveBinaryPath(customPath: customBinaryPath, portableRoot: portableRoot) else {
+            return
+        }
+        let normCwd = (workingDirectory.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }) ?? ""
+
+        warmLock.lock()
+        isShuttingDown = false
+        if let existing = warmWorker {
+            if existing.isBusy {
+                warmLock.unlock()
+                return
+            }
+            if existing.matches(
+                binaryPath: binaryPath,
+                portableRoot: portableRoot,
+                model: model,
+                allowTools: allowTools,
+                workingDirectory: normCwd,
+                conversationId: conversationId
+            ) {
+                warmLock.unlock()
+                return
+            }
+            warmWorker = nil
+            warmLock.unlock()
+            existing.close()
+        } else if isPrewarming {
+            warmLock.unlock()
+            return
+        } else {
+            warmLock.unlock()
+        }
+
+        warmLock.lock()
+        guard !isPrewarming, !isShuttingDown else {
+            warmLock.unlock()
+            return
+        }
+        isPrewarming = true
+        warmLock.unlock()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                self.warmLock.lock()
+                self.isPrewarming = false
+                self.warmLock.unlock()
+            }
+            guard let spawned = try? self.spawnWarmWorker(
+                binaryPath: binaryPath,
+                portableRoot: portableRoot,
+                model: model,
+                allowTools: allowTools,
+                workingDirectory: normCwd,
+                conversationId: conversationId
+            ) else {
+                return
+            }
+
+            self.warmLock.lock()
+            if self.isShuttingDown || self.warmWorker != nil {
+                self.warmLock.unlock()
+                spawned.close()
+                return
+            }
+            self.warmWorker = spawned
+            self.warmLock.unlock()
+        }
+    }
+
+    private func spawnWarmWorker(
+        binaryPath: String,
+        portableRoot: String,
+        model: String,
+        allowTools: Bool,
+        workingDirectory: String,
+        conversationId: String?,
+        initTimeout: TimeInterval = 25.0
+    ) throws -> AGYWarmWorker {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: binaryPath)
+
+        var args: [String] = [
+            "--disable-slash-commands",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json"
+        ]
+        if !model.isEmpty {
+            args.append(contentsOf: ["--model", model])
+        }
+        if let convId = conversationId, !convId.isEmpty {
+            args.append(contentsOf: ["--conversation", convId])
+        }
+        if allowTools {
+            args.append("--dangerously-skip-permissions")
+        }
+
+        proc.arguments = args
+        proc.environment = Self.buildEnvironment(portableRoot: portableRoot)
+        if !workingDirectory.isEmpty, FileManager.default.fileExists(atPath: workingDirectory) {
+            proc.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
+        }
+
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+
+        let worker = AGYWarmWorker(
+            binaryPath: binaryPath,
+            portableRoot: portableRoot,
+            model: model,
+            allowTools: allowTools,
+            workingDirectory: workingDirectory,
+            conversationId: conversationId,
+            process: proc,
+            stdinPipe: stdinPipe,
+            stdoutPipe: stdoutPipe,
+            stderrPipe: stderrPipe
+        )
+
+        do {
+            try proc.run()
+        } catch {
+            worker.close()
+            throw error
+        }
+
+        let deadline = Date(timeIntervalSinceNow: initTimeout)
+        while Date() < deadline {
+            if !proc.isRunning {
+                let errTail = worker.stderrTail.suffix(5).joined(separator: " ")
+                worker.close()
+                throw NSError(
+                    domain: "AGYCLIRunner",
+                    code: Int(proc.terminationStatus),
+                    userInfo: [NSLocalizedDescriptionKey: errTail.isEmpty ? "AGY exited during startup." : errTail]
+                )
+            }
+
+            let remaining = max(0.05, min(0.25, deadline.timeIntervalSinceNow))
+            guard let item = worker.popLine(timeout: remaining) else { continue }
+            switch item {
+            case .stderr:
+                continue
+            case .eof:
+                let errTail = worker.stderrTail.suffix(5).joined(separator: " ")
+                worker.close()
+                throw NSError(
+                    domain: "AGYCLIRunner",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: errTail.isEmpty ? "AGY closed stdout during startup." : errTail]
+                )
+            case .stdout(let line):
+                guard let event = Self.parseNDJSONLine(line) else { continue }
+                switch event {
+                case .initialized(let convId):
+                    worker.conversationId = convId
+                    return worker
+                case .finished(_, let finalResponse, let status):
+                    if status.uppercased() != "SUCCESS" {
+                        let msg = finalResponse ?? worker.stderrTail.suffix(5).joined(separator: " ")
+                        worker.close()
+                        throw NSError(
+                            domain: "AGYCLIRunner",
+                            code: -1,
+                            userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "AGY warm startup error." : msg]
+                        )
+                    }
+                    return worker
+                default:
+                    continue
+                }
+            }
+        }
+
+        worker.close()
+        throw NSError(
+            domain: "AGYCLIRunner",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "AGY warm worker init timed out."]
+        )
+    }
+
+    private func streamTurnWarm(
+        binaryPath: String,
+        prompt: String,
+        model: String,
+        conversationId: String?,
+        allowTools: Bool,
+        portableRoot: String,
+        workingDirectory: String,
+        onEvent: @escaping @Sendable (AGYStreamEvent) -> Void
+    ) async throws {
+        guard let payload = Self.encodeUserMessageJSON(prompt) else {
+            throw NSError(
+                domain: "AGYCLIRunner",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to encode AGY stream-json user message."]
+            )
+        }
+
+        var acquiredWorker: AGYWarmWorker?
+        var workerToClose: AGYWarmWorker?
+
+        warmLock.lock()
+        isShuttingDown = false
+        if let existing = warmWorker {
+            if !existing.isBusy && existing.matches(
+                binaryPath: binaryPath,
+                portableRoot: portableRoot,
+                model: model,
+                allowTools: allowTools,
+                workingDirectory: workingDirectory,
+                conversationId: conversationId
+            ) {
+                existing.isBusy = true
+                acquiredWorker = existing
+            } else {
+                warmWorker = nil
+                workerToClose = existing
+            }
+        }
+        warmLock.unlock()
+
+        workerToClose?.close()
+
+        let worker: AGYWarmWorker
+        if let reused = acquiredWorker {
+            reused.drainStaleLines()
+            if !reused.isAlive {
+                warmLock.lock()
+                if warmWorker === reused { warmWorker = nil }
+                warmLock.unlock()
+                reused.close()
+                let spawned = try spawnWarmWorker(
+                    binaryPath: binaryPath,
+                    portableRoot: portableRoot,
+                    model: model,
+                    allowTools: allowTools,
+                    workingDirectory: workingDirectory,
+                    conversationId: conversationId
+                )
+                spawned.isBusy = true
+                warmLock.lock()
+                warmWorker = spawned
+                warmLock.unlock()
+                worker = spawned
+            } else {
+                worker = reused
+            }
+        } else {
+            let spawned = try spawnWarmWorker(
+                binaryPath: binaryPath,
+                portableRoot: portableRoot,
+                model: model,
+                allowTools: allowTools,
+                workingDirectory: workingDirectory,
+                conversationId: conversationId
+            )
+            spawned.isBusy = true
+            warmLock.lock()
+            warmWorker = spawned
+            warmLock.unlock()
+            worker = spawned
+        }
+
+        var emittedAnyEvent = false
+        let evictWorker: () -> Void = {
+            self.warmLock.lock()
+            if self.warmWorker === worker {
+                self.warmWorker = nil
+            }
+            self.warmLock.unlock()
+            worker.close()
+        }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if let convId = worker.conversationId, !convId.isEmpty {
+                        onEvent(.initialized(conversationId: convId))
+                    }
+
+                    do {
+                        try worker.writeLine(payload)
+                    } catch {
+                        evictWorker()
+                        continuation.resume(throwing: error)
+                        return
+                    }
+
+                    while true {
+                        if Task.isCancelled || worker.isClosed {
+                            evictWorker()
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+
+                        guard let item = worker.popLine(timeout: 0.25) else {
+                            if !worker.isAlive {
+                                let errTail = worker.stderrTail.suffix(5).joined(separator: " ")
+                                evictWorker()
+                                continuation.resume(throwing: NSError(
+                                    domain: "AGYCLIRunner",
+                                    code: emittedAnyEvent ? -2 : -1,
+                                    userInfo: [NSLocalizedDescriptionKey: errTail.isEmpty ? "AGY warm worker exited unexpectedly." : errTail]
+                                ))
+                                return
+                            }
+                            continue
+                        }
+
+                        switch item {
+                        case .stderr:
+                            continue
+                        case .eof:
+                            let errTail = worker.stderrTail.suffix(5).joined(separator: " ")
+                            evictWorker()
+                            continuation.resume(throwing: NSError(
+                                domain: "AGYCLIRunner",
+                                code: emittedAnyEvent ? -2 : -1,
+                                userInfo: [NSLocalizedDescriptionKey: errTail.isEmpty ? "AGY warm worker closed stdout." : errTail]
+                            ))
+                            return
+                        case .stdout(let line):
+                            guard let event = Self.parseNDJSONLine(line) else { continue }
+                            emittedAnyEvent = true
+                            switch event {
+                            case .initialized(let convId):
+                                worker.conversationId = convId
+                                onEvent(event)
+                            case .finished(let convId, _, let status):
+                                if let cid = convId, !cid.isEmpty {
+                                    worker.conversationId = cid
+                                }
+                                worker.hasServedTurn = true
+                                worker.isBusy = false
+                                onEvent(event)
+                                if status.uppercased() != "SUCCESS" {
+                                    evictWorker()
+                                }
+                                continuation.resume()
+                                return
+                            default:
+                                onEvent(event)
+                            }
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            evictWorker()
+        }
     }
 
     private func terminateProcess(_ proc: Process) {
@@ -374,7 +1044,7 @@ public final class AGYCLIRunner: @unchecked Sendable {
         }
     }
 
-    /// Executes a single turn via `agy -p <prompt> --output-format stream-json`, streaming NDJSON events live.
+    /// Executes a single turn via the warm `agy` worker (if enabled) or falls back cleanly to one-shot `agy -p`.
     public func streamTurn(
         prompt: String,
         model: String,
@@ -384,6 +1054,7 @@ public final class AGYCLIRunner: @unchecked Sendable {
         portableRoot: String = "",
         workingDirectory: String? = nil,
         isInteractive: Bool = true,
+        useWarmWorker: Bool = false,
         onEvent: @escaping @Sendable (AGYStreamEvent) -> Void
     ) async throws {
         guard let binaryPath = Self.resolveBinaryPath(customPath: customBinaryPath, portableRoot: portableRoot) else {
@@ -392,6 +1063,31 @@ public final class AGYCLIRunner: @unchecked Sendable {
                 code: 404,
                 userInfo: [NSLocalizedDescriptionKey: "Antigravity CLI (`agy`) not found. Open Settings → Google Antigravity (AGY) and click 'Download AGY CLI' or select your AGY-Portable folder."]
             )
+        }
+
+        let normCwd = (workingDirectory.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }) ?? ""
+
+        if isInteractive && useWarmWorker {
+            do {
+                try await streamTurnWarm(
+                    binaryPath: binaryPath,
+                    prompt: prompt,
+                    model: model,
+                    conversationId: conversationId,
+                    allowTools: allowTools,
+                    portableRoot: portableRoot,
+                    workingDirectory: normCwd,
+                    onEvent: onEvent
+                )
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let nsError as NSError where nsError.code == -2 {
+                // Already streamed partial output; don't silently duplicate the turn via fallback.
+                throw nsError
+            } catch {
+                // Warm startup or broken pipe before output started: gracefully fall back to one-shot `-p`.
+            }
         }
 
         let runId = UUID()

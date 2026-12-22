@@ -524,6 +524,9 @@ public struct FloatingPromptView: View {
     private func messageRow(for message: ChatMessage) -> some View {
         switch message.role {
         case .user:
+            if message.isWakeNotice {
+                timerWakeRow(for: message)
+            } else {
             VStack(alignment: .trailing, spacing: 6) {
                 if !message.attachedImages.isEmpty {
                     HStack(spacing: 8) {
@@ -568,11 +571,16 @@ public struct FloatingPromptView: View {
                     }
                 }
             }
+            }
 
         case .tool:
             // Standalone chronological tool call block (completely separate from the assistant text bubble)
             if let record = message.toolRecords.first {
-                toolRecordBadge(record)
+                if record.toolName.lowercased() == "set_timer" {
+                    timerBadge(record)
+                } else {
+                    toolRecordBadge(record)
+                }
             } else {
                 toolRecordBadge(
                     ToolExecutionRecord(
@@ -683,6 +691,69 @@ public struct FloatingPromptView: View {
             }
             .padding(.vertical, 4)
         }
+    }
+
+    private func timerWakeRow(for message: ChatMessage) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "timer.badge.checkmark")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+            Text("Timer fired")
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+            Text(message.content)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    @MainActor
+    @ViewBuilder
+    private func timerBadge(_ record: ToolExecutionRecord) -> some View {
+        let timer = Self.timerFor(record: record)
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            HStack(spacing: 6) {
+                Image(systemName: (timer?.fired ?? false) ? "timer.badge.checkmark" : "timer")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                Text((timer?.fired ?? false) ? "Timer fired" : "Timer waiting")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                if let t = timer, !t.title.isEmpty {
+                    Text(t.title)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                if let t = timer, !t.fired {
+                    Text(Self.countdown(max(0, Int(t.firesAt.timeIntervalSince(context.date)))))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    @MainActor
+    private static func timerFor(record: ToolExecutionRecord) -> WakeTimer? {
+        let pattern = #"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"#
+        guard let range = record.output.range(of: pattern, options: .regularExpression),
+              let uuid = UUID(uuidString: String(record.output[range])) else { return nil }
+        return TimerManager.shared.timers.first(where: { $0.id == uuid })
+    }
+
+    private static func countdown(_ seconds: Int) -> String {
+        if seconds >= 3600 { return String(format: "%dh%02dm", seconds / 3600, (seconds % 3600) / 60) }
+        if seconds >= 60 { return String(format: "%dm%02ds", seconds / 60, seconds % 60) }
+        return "\(seconds)s"
     }
 
     @ViewBuilder

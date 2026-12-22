@@ -238,6 +238,17 @@ public struct SettingsSheetView: View {
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.secondary)
                             }
+
+                            Divider()
+                                .padding(.vertical, 2)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Toggle("Keep AGY always warm (faster replies)", isOn: $settings.keepAGYAlwaysWarm)
+                                    .font(.system(size: 12))
+                                Text("Keeps one background `agy` process ready in memory so your first prompt starts immediately. Turn off for 0 MB idle RAM.")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         .padding(12)
                         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -331,6 +342,14 @@ public struct SettingsSheetView: View {
 
                         Toggle("Enable Server-Side Web Search", isOn: $settings.enableServerSideSearch)
                             .font(.system(size: 13))
+
+                        Toggle("DeepSeek Search API (tier-0 web_search / fetch_url)", isOn: $settings.enableDeepSeekSearchAPI)
+                            .font(.system(size: 12))
+                            .padding(.leading, 14)
+
+                        Toggle("Wake-Up Timers (set_timer / list_timers / cancel_timer)", isOn: $settings.enableTimersTool)
+                            .font(.system(size: 12))
+                            .padding(.leading, 14)
                     }
 
                     Divider()

@@ -229,6 +229,7 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
     public var toolRecords: [ToolExecutionRecord]
     public var attachedImages: [AttachedImage]
     public var systemNote: String?
+    public var isWakeNotice: Bool
     public var timestamp: Date
 
     public init(
@@ -242,6 +243,7 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         toolRecords: [ToolExecutionRecord] = [],
         attachedImages: [AttachedImage] = [],
         systemNote: String? = nil,
+        isWakeNotice: Bool = false,
         timestamp: Date = Date()
     ) {
         self.id = id
@@ -254,11 +256,12 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         self.toolRecords = toolRecords
         self.attachedImages = attachedImages
         self.systemNote = systemNote
+        self.isWakeNotice = isWakeNotice
         self.timestamp = timestamp
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, role, content, reasoningContent, toolCalls, toolCallId, toolName, toolRecords, attachedImages, systemNote, timestamp
+        case id, role, content, reasoningContent, toolCalls, toolCallId, toolName, toolRecords, attachedImages, systemNote, isWakeNotice, timestamp
     }
 
     public init(from decoder: Decoder) throws {
@@ -273,6 +276,7 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         self.toolRecords = try container.decodeIfPresent([ToolExecutionRecord].self, forKey: .toolRecords) ?? []
         self.attachedImages = try container.decodeIfPresent([AttachedImage].self, forKey: .attachedImages) ?? []
         self.systemNote = try container.decodeIfPresent(String.self, forKey: .systemNote)
+        self.isWakeNotice = try container.decodeIfPresent(Bool.self, forKey: .isWakeNotice) ?? false
         self.timestamp = try container.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
     }
 }

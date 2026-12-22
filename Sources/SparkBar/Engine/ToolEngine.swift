@@ -245,6 +245,46 @@ public enum ToolRegistry {
             ])
         }
 
+        if settings.enableTimersTool {
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": "set_timer",
+                    "description": "Schedule a wake-up timer with a custom title and duration. When the timer fires, the model is automatically woken with a new message so it can continue working without any user input.",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "title": ["type": "string", "description": "Short human-readable timer title"],
+                            "seconds": ["type": "integer", "description": "Duration in seconds before the timer fires (1 to 604800)"]
+                        ],
+                        "required": ["seconds"]
+                    ]
+                ]
+            ])
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": "list_timers",
+                    "description": "List all scheduled timers and their current state (active or fired).",
+                    "parameters": ["type": "object", "properties": [:], "required": []]
+                ]
+            ])
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": "cancel_timer",
+                    "description": "Cancel a scheduled timer by its id (from set_timer or list_timers).",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "timer_id": ["type": "string", "description": "The UUID of the timer to cancel"]
+                        ],
+                        "required": ["timer_id"]
+                    ]
+                ]
+            ])
+        }
+
         return tools
     }
 }
@@ -296,6 +336,18 @@ public enum ToolExecutor {
             let action = args["action"] as? String ?? "read"
             let text = args["text"] as? String
             result = await performClipboard(action: action, text: text)
+        case "set_timer":
+            let title = args["title"] as? String ?? "Timer"
+            let seconds = args["seconds"] as? Int ?? 300
+            let t = await MainActor.run { TimerManager.shared.schedule(title: title, seconds: seconds) }
+            result = ("Timer set: \"\(t.title)\" for \(t.seconds)s (id \(t.id.uuidString)). It will wake me automatically when it fires.", false)
+        case "list_timers":
+            let list = await MainActor.run { TimerManager.shared.formattedTimers() }
+            result = (list, false)
+        case "cancel_timer":
+            let idStr = args["timer_id"] as? String ?? ""
+            let ok = await MainActor.run { TimerManager.shared.cancel(id: UUID(uuidString: idStr) ?? UUID()) }
+            result = (ok ? "Timer \(idStr) cancelled." : "No active timer with id \(idStr).", !ok)
         default:
             result = ("Unknown tool '\(call.name)'", true)
         }
@@ -331,6 +383,12 @@ public enum ToolExecutor {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return ("Error: Empty search query.", true)
+        }
+
+        // 0. DeepSeek Search API (JSON; reuses the DeepSeek provider key, falls through on failure)
+        if let dsResults = await DeepSeekSearchAPI.search(query: trimmed),
+           !dsResults.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (dsResults, false)
         }
 
         // 1. Primary: Native offscreen WKWebView search (executes with a real macOS Safari WebKit engine)
@@ -454,6 +512,12 @@ public enum ToolExecutor {
         guard let url = URL(string: urlString) else {
             return ("Error: Invalid URL '\(urlString)'", true)
         }
+
+        // 0. DeepSeek Fetch API (URL -> Markdown), falls through to raw HTML scrape on failure
+        if let markdown = await DeepSeekSearchAPI.fetch(urlString: urlString) {
+            return (markdown, false)
+        }
+
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) SparkBar/1.0", forHTTPHeaderField: "User-Agent")

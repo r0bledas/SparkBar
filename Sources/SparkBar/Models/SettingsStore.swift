@@ -17,6 +17,7 @@ public final class SettingsStore: ObservableObject {
             }
             Task {
                 await refreshModelsForCurrentProvider()
+                syncAGYWarmWorker(conversationId: ChatViewModel.shared.activeAGYConversationId)
             }
         }
     }
@@ -26,6 +27,7 @@ public final class SettingsStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(selectedModels, forKey: "sparkbar.selectedModels")
             syncEffortLevelWithCurrentModel()
+            syncAGYWarmWorker(conversationId: ChatViewModel.shared.activeAGYConversationId)
         }
     }
 
@@ -36,6 +38,7 @@ public final class SettingsStore: ObservableObject {
     @Published public var reasoningEffort: String {
         didSet {
             UserDefaults.standard.set(reasoningEffort, forKey: "sparkbar.reasoningEffort")
+            syncAGYWarmWorker(conversationId: ChatViewModel.shared.activeAGYConversationId)
         }
     }
 
@@ -63,6 +66,7 @@ public final class SettingsStore: ObservableObject {
     @Published public var enableTools: Bool {
         didSet {
             UserDefaults.standard.set(enableTools, forKey: "sparkbar.enableTools")
+            syncAGYWarmWorker(conversationId: ChatViewModel.shared.activeAGYConversationId)
         }
     }
 
@@ -96,6 +100,20 @@ public final class SettingsStore: ObservableObject {
         }
     }
 
+    /// Tier-0 search/URL-read via DeepSeek's Search & Fetch APIs (same DeepSeek bearer key).
+    @Published public var enableDeepSeekSearchAPI: Bool {
+        didSet {
+            UserDefaults.standard.set(enableDeepSeekSearchAPI, forKey: "sparkbar.enableDeepSeekSearchAPI")
+        }
+    }
+
+    /// Timer tools: set_timer / list_timers / cancel_timer (auto-wake the model when a timer fires).
+    @Published public var enableTimersTool: Bool {
+        didSet {
+            UserDefaults.standard.set(enableTimersTool, forKey: "sparkbar.enableTimersTool")
+        }
+    }
+
     @Published public var pinWindowOnBlur: Bool {
         didSet {
             UserDefaults.standard.set(pinWindowOnBlur, forKey: "sparkbar.pinWindowOnBlur")
@@ -126,6 +144,7 @@ public final class SettingsStore: ObservableObject {
     @Published public var agyCustomBinaryPath: String {
         didSet {
             UserDefaults.standard.set(agyCustomBinaryPath, forKey: "sparkbar.agyCustomBinaryPath")
+            syncAGYWarmWorker(conversationId: ChatViewModel.shared.activeAGYConversationId)
         }
     }
 
@@ -133,7 +152,32 @@ public final class SettingsStore: ObservableObject {
     @Published public var agyPortableRootPath: String {
         didSet {
             UserDefaults.standard.set(agyPortableRootPath, forKey: "sparkbar.agyPortableRootPath")
+            syncAGYWarmWorker(conversationId: ChatViewModel.shared.activeAGYConversationId)
         }
+    }
+
+    /// Keeps one persistent `agy` worker warm and ready in the background for faster replies (default ON).
+    @Published public var keepAGYAlwaysWarm: Bool {
+        didSet {
+            UserDefaults.standard.set(keepAGYAlwaysWarm, forKey: "sparkbar.keepAGYAlwaysWarm")
+            syncAGYWarmWorker(conversationId: ChatViewModel.shared.activeAGYConversationId)
+        }
+    }
+
+    /// Ensures the persistent AGY warm worker matches current settings, or shuts it down when disabled / non-AGY.
+    public func syncAGYWarmWorker(conversationId: String? = nil) {
+        guard keepAGYAlwaysWarm, selectedProvider == .antigravity else {
+            AGYCLIRunner.shared.shutdownWarmWorkers()
+            return
+        }
+        AGYCLIRunner.shared.prewarmInteractive(
+            model: effectiveModelIdForExecution,
+            conversationId: conversationId,
+            allowTools: enableTools,
+            customBinaryPath: agyCustomBinaryPath,
+            portableRoot: agyPortableRootPath,
+            workingDirectory: JobManager.shared.currentWorkingDirectory
+        )
     }
 
     /// Beta local HTTP API endpoint (OpenAI / Anthropic / Ollama compatible) bound to 127.0.0.1.
@@ -219,6 +263,7 @@ public final class SettingsStore: ObservableObject {
         You are an AI assistant running inside SparkBar, an ultra-fast, lightweight native macOS Spotlight launcher (⌥ + Space).
         You are primarily a live web-search and quick-answer bot: whenever tools are enabled and the user asks about factual topics, app features, how-to questions, live events, or anything that may have changed, ALWAYS run `web_search` first instead of guessing from memory.
         Keep answers short, direct, and formatted in clean Markdown.
+        When the user asks for a reminder, deadline, or delayed follow-up, use `set_timer` with a clear title and duration in seconds; the timer wakes you automatically when it fires.
         """
 
         self.enableTools = defaults.object(forKey: "sparkbar.enableTools") as? Bool ?? true
@@ -227,12 +272,15 @@ public final class SettingsStore: ObservableObject {
         self.enableFileTools = defaults.object(forKey: "sparkbar.enableFileTools") as? Bool ?? true
         self.enableClipboardTool = defaults.object(forKey: "sparkbar.enableClipboardTool") as? Bool ?? true
         self.enableServerSideSearch = defaults.object(forKey: "sparkbar.enableServerSideSearch") as? Bool ?? true
+        self.enableDeepSeekSearchAPI = defaults.object(forKey: "sparkbar.enableDeepSeekSearchAPI") as? Bool ?? true
+        self.enableTimersTool = defaults.object(forKey: "sparkbar.enableTimersTool") as? Bool ?? true
         self.pinWindowOnBlur = defaults.object(forKey: "sparkbar.pinWindowOnBlur") as? Bool ?? false
         self.openOnStartup = defaults.object(forKey: "sparkbar.openOnStartup") as? Bool ?? false
         self.showMenuBarIcon = defaults.object(forKey: "sparkbar.showMenuBarIcon") as? Bool ?? true
         self.temperature = defaults.object(forKey: "sparkbar.temperature") as? Double ?? 0.3
         self.agyCustomBinaryPath = defaults.string(forKey: "sparkbar.agyCustomBinaryPath") ?? ""
         self.agyPortableRootPath = defaults.string(forKey: "sparkbar.agyPortableRootPath") ?? ""
+        self.keepAGYAlwaysWarm = defaults.object(forKey: "sparkbar.keepAGYAlwaysWarm") as? Bool ?? true
         self.enableLocalAPIServer = defaults.object(forKey: "sparkbar.enableLocalAPIServer") as? Bool ?? false
         let savedPort = defaults.integer(forKey: "sparkbar.localAPIServerPort")
         self.localAPIServerPort = (savedPort >= 1024 && savedPort <= 65535) ? savedPort : 11435

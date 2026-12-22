@@ -84,6 +84,8 @@ public final class ChatViewModel: ObservableObject {
     private var pendingModelId: String? = nil
     private var currentAGYConversationId: String? = nil
 
+    public var activeAGYConversationId: String? { currentAGYConversationId }
+
     public init() {}
 
     /// Detects if macOS dropped a screenshot/image path (like `/var/folders/.../NSIRD_screencaptureui_.../Screenshot...png`)
@@ -123,7 +125,7 @@ public final class ChatViewModel: ObservableObject {
         sendPrompt(prompt)
     }
 
-    public func sendPrompt(_ prompt: String) {
+    public func sendPrompt(_ prompt: String, isWakeNotice: Bool = false) {
         currentTask?.cancel()
         errorMessage = nil
         showHistory = false
@@ -140,7 +142,7 @@ public final class ChatViewModel: ObservableObject {
         let switchNote = pendingModelSwitchNote
         pendingModelSwitchNote = nil
 
-        let userMsg = ChatMessage(role: .user, content: prompt, attachedImages: imagesToSend, systemNote: switchNote)
+        let userMsg = ChatMessage(role: .user, content: prompt, attachedImages: imagesToSend, systemNote: switchNote, isWakeNotice: isWakeNotice)
         messages.append(userMsg)
         persistCurrentSession()
 
@@ -162,6 +164,7 @@ public final class ChatViewModel: ObservableObject {
         activeToolStatus = nil
         if wasActive {
             persistCurrentSession()
+            SettingsStore.shared.syncAGYWarmWorker(conversationId: currentAGYConversationId)
         }
     }
 
@@ -266,6 +269,7 @@ public final class ChatViewModel: ObservableObject {
         showHistory = false
         ConversationStore.shared.activeSessionId = nil
         PanelController.shared.syncPanelHeight(hasMessages: false)
+        SettingsStore.shared.syncAGYWarmWorker(conversationId: nil)
     }
 
     /// Backwards-compatible alias used by shortcuts/menus: archives current conversation and resets the bar.
@@ -288,6 +292,7 @@ public final class ChatViewModel: ObservableObject {
         pendingModelSwitchNote = nil
         ConversationStore.shared.activeSessionId = session.id
         PanelController.shared.syncPanelHeight(hasMessages: !messages.isEmpty)
+        SettingsStore.shared.syncAGYWarmWorker(conversationId: session.agyConversationId)
     }
 
     /// Re-runs the last user turn by trimming everything after the last user message and re-invoking the agent loop.
@@ -521,7 +526,8 @@ public final class ChatViewModel: ObservableObject {
                 allowTools: settings.enableTools,
                 customBinaryPath: settings.agyCustomBinaryPath,
                 portableRoot: settings.agyPortableRootPath,
-                workingDirectory: JobManager.shared.currentWorkingDirectory
+                workingDirectory: JobManager.shared.currentWorkingDirectory,
+                useWarmWorker: settings.keepAGYAlwaysWarm
             ) { [weak self] event in
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
